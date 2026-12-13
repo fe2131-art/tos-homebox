@@ -1,0 +1,199 @@
+version: "3.8"
+
+services:
+  __APP_ID__:
+    # HomeBox 0.27.1 is a self-hosted home
+    # inventory system by the HomeBox
+    # project (Sysadmins Media): track
+    # items, locations, labels, warranties
+    # and attachments in a single container
+    # on this NAS. Packaged from the
+    # upstream author's own Docker Hub
+    # image sysadminsmedia/homebox:
+    # 0.27.1-rootless, version-pinned for
+    # amd64 and arm64 (verified from the
+    # Docker Hub and registry APIs), not
+    # latest. The rootless variant is used
+    # instead of the hardened distroless
+    # variant because HomeBox refuses to
+    # start without a secret API key pepper
+    # of at least 32 bytes, and the
+    # hardened image has no shell to
+    # generate and persist one on first
+    # start; the only alternative would be
+    # a packaged literal secret shared by
+    # every install. One container,
+    # embedded SQLite, no external
+    # database or service needed.
+    # Licence: AGPL-3.0 (upstream LICENSE
+    # bundled verbatim as
+    # upstream-LICENSE.txt). The HomeBox
+    # name belongs to its project; this
+    # package runs the unmodified upstream
+    # image under its own name and does not
+    # suggest endorsement. The icon is
+    # drawn for this package and is not the
+    # upstream logo.
+    image: sysadminsmedia/homebox:0.27.1-rootless
+    container_name: __APP_ID__
+    restart: unless-stopped
+    # Everything HomeBox stores lives in
+    # the app data folder, mounted at
+    # /data, the image's own data
+    # directory: the SQLite database
+    # (homebox.db), uploaded attachments,
+    # the API key pepper this package
+    # generates on first start
+    # (api-key-pepper.txt, mode 600, never
+    # printed to the log) and the seeded
+    # first account password
+    # (admin-password.txt, mode 600, never
+    # printed to the log). Back the whole
+    # folder up together and protect it:
+    # deleting the folder deletes every
+    # account, item and attachment, and
+    # losing the pepper invalidates every
+    # API key. No default or packaged
+    # credential exists.
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/data:/data
+    # Web port only (7745 inside the
+    # container, the image's own port):
+    # open http://<NAS>:19013/ . On first
+    # start this package seeds the first
+    # account, admin@homebox.local, with a
+    # randomly generated password in
+    # data/admin-password.txt (read it in
+    # the file manager, sign in and change
+    # it; after a change the file no longer
+    # matches), because upstream leaves
+    # registration open by default and
+    # disabling it would also block the
+    # owner from creating the first
+    # account. Registration is then
+    # disabled for the running server;
+    # further members join by group
+    # invitation. Keep this port on a
+    # trusted LAN or behind your own
+    # reverse proxy or VPN; do not expose
+    # plain http to the internet. Only
+    # this one host port is published.
+    ports:
+      - "19013:7745"
+    # Third-party API disclosure: by
+    # default HomeBox sends nothing off
+    # the NAS. The upstream hourly GitHub
+    # release check and the optional
+    # analytics are disabled in this
+    # package. Only actions you take or
+    # features an admin configures contact
+    # the outside: barcode product lookup
+    # queries public product databases
+    # (such as Open Food Facts and
+    # UPCitemdb) with the barcode you
+    # scanned, notifiers send to the
+    # endpoints you configured, password
+    # reset mail uses the SMTP server you
+    # configured, and OpenID Connect
+    # sign-in uses the provider you
+    # configured; all are off or unused
+    # until then. Hostnames are resolved
+    # through your configured DNS
+    # resolver. This is disclosed in the
+    # .lang in all 26 languages.
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - no_proxy=127.0.0.1,localhost
+      - HOME=/data
+      - HBOX_OPTIONS_GITHUB_RELEASE_CHECK=false
+      - HBOX_OPTIONS_ALLOW_ANALYTICS=false
+    # First-start wrapper (the image's own
+    # Alpine shell): generate and persist
+    # the required API key pepper, seed the
+    # first account while registration is
+    # briefly enabled on loopback only
+    # inside the container, verify the
+    # seeded sign-in, then exec HomeBox
+    # with registration disabled. Secrets
+    # are generated into mode-600 files in
+    # the data folder and never printed.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+        umask 077
+        mkdir -p /data
+        if [ ! -s /data/api-key-pepper.txt ]; then
+          head -c 48 /dev/urandom | base64 | tr -d '\n' > /data/api-key-pepper.txt.tmp
+          chmod 600 /data/api-key-pepper.txt.tmp
+          mv /data/api-key-pepper.txt.tmp /data/api-key-pepper.txt
+        fi
+        chmod 600 /data/api-key-pepper.txt
+        HBOX_AUTH_API_KEY_PEPPER=$(cat /data/api-key-pepper.txt)
+        export HBOX_AUTH_API_KEY_PEPPER
+        if [ ! -f /data/.seeded ]; then
+          if [ -s /data/admin-password.txt ]; then
+            PW=$(cat /data/admin-password.txt)
+          else
+            PW=$(head -c 24 /dev/urandom | base64 | tr -d '\n/+=')
+            printf '%s\n' "$PW" > /data/admin-password.txt
+            chmod 600 /data/admin-password.txt
+          fi
+          HBOX_OPTIONS_ALLOW_REGISTRATION=true /app/api /data/config.yml &
+          PID=$!
+          i=0
+          until wget -q -O /dev/null http://127.0.0.1:7745/api/v1/status; do
+            i=$((i + 1))
+            if [ "$i" -gt 60 ]; then
+              kill "$PID" || true
+              echo "homebox seed: server did not become ready" >&2
+              exit 1
+            fi
+            sleep 1
+          done
+          wget -q -O /dev/null --header='Content-Type: application/json' --post-data="{\"name\":\"Admin\",\"email\":\"admin@homebox.local\",\"password\":\"$PW\"}" http://127.0.0.1:7745/api/v1/users/register || true
+          if ! wget -q -O /dev/null --header='Content-Type: application/json' --post-data="{\"username\":\"admin@homebox.local\",\"password\":\"$PW\"}" http://127.0.0.1:7745/api/v1/users/login; then
+            kill "$PID" || true
+            echo "homebox seed: seeded account sign-in failed" >&2
+            exit 1
+          fi
+          touch /data/.seeded
+          kill "$PID"
+          wait "$PID" || true
+        fi
+        export HBOX_OPTIONS_ALLOW_REGISTRATION=false
+        exec /app/api /data/config.yml
+    # Runs as the unprivileged user
+    # 1000:1000 from the start; no root
+    # phase. The image's own user is the
+    # unprivileged nonroot account
+    # (uid 65532); this package uses
+    # 1000:1000 so the app data folder the
+    # TOS installer prepares stays
+    # writable. HomeBox only reads its
+    # world-readable program files, writes
+    # only inside /data and listens on the
+    # unprivileged port 7745, so no root
+    # operation is needed. No privileged
+    # mode, host networking, devices or
+    # docker socket are needed.
+    user: "1000:1000"
+    healthcheck:
+      # Real probe, the same one the image
+      # itself declares: an HTTP GET of
+      # /api/v1/status with the image's own
+      # wget. The proxy variables are unset
+      # first so the probe always stays on
+      # loopback.
+      test: ["CMD-SHELL", "unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY; wget --no-verbose --tries=1 -O /dev/null http://127.0.0.1:7745/api/v1/status"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+x-app-meta:
+  web:
+    port: 19013
+    protocol: http
